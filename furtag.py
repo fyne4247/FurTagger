@@ -3772,7 +3772,8 @@ class TagIntegrator(HydrusMixin):
 
     @staticmethod
     def _sidecar_write_marker(media: Path) -> Path:
-        return media.parent / ".furtag-tmp" / (media.name + ".sidecars-pending")
+        key = hashlib.sha256(os.fsencode(media.name)).hexdigest()
+        return media.parent / ".furtag-tmp" / (key + ".sidecars-pending")
 
     def _write_sidecar_results(self, media: Path, tags: Set[str],
                                urls: Set[str]) -> bool:
@@ -6254,8 +6255,9 @@ class TagIntegrator(HydrusMixin):
             summary.total_items = len(items)
             summary.cancelled = self.cancelled()
 
-            self.finalize_dir_fingerprints(
-                candidate_dirs, pdf_page_dirs, ledger_mgr, root=root)
+            if not writes.stopped:
+                self.finalize_dir_fingerprints(
+                    candidate_dirs, pdf_page_dirs, ledger_mgr, root=root)
             try:
                 ledger_mgr.save_all()
             except DiskScanStopped:
@@ -7359,7 +7361,7 @@ def main() -> None:
             opts.sync_sidecars = True
         try:
             summary = ti.run(root, options=opts)
-            if summary.pending_review:
+            if summary.pending_review and not summary.cancelled:
                 _cli_review_loop(ti, root)
         except KeyboardInterrupt:
             ti.request_cancel()

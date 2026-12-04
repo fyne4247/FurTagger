@@ -159,6 +159,24 @@ class TestDiskSpace(FolderScanFixture):
         self.assertIsNone(ledger.dir_manifest)
         self.assertEqual(self.engine().discover(self.root)["items"][0].path, media)
 
+    def test_recovery_marker_fits_when_both_sidecar_names_fit(self):
+        media = self.make_file("x" * 239 + ".jpg")
+        ti = self.engine()
+        self.assertTrue(ti._write_sidecar_results(media, {"tag"}, {"url"}))
+        self.assertEqual(ti.tag_sidecar_path(media).read_text(), "tag\n")
+        self.assertEqual(ti.url_sidecar_path(media).read_text(), "url\n")
+
+    def test_ending_during_sidecar_write_skips_final_directory_walk(self):
+        ti = self.engine()
+        self.make_file("a.jpg")
+        with patch.object(ti, "hash_tier", return_value=(
+                {"tag"}, set(), ["e621"], set()
+        )), patch.object(furtag, "atomic_write_bytes", side_effect=FULL), patch.object(
+                ti, "finalize_dir_fingerprints") as finalize:
+            summary = ti.run(self.root, use_terminal_display=False)
+        self.assertEqual(summary.stop_reason, "disk_full")
+        finalize.assert_not_called()
+
     def test_atomic_text_sidecar_preserves_existing_bytes_on_failed_flush(self):
         path = self.make_file("test.txt", b"first\r\nlast")
         ti = self.engine()

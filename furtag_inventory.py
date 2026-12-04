@@ -152,6 +152,8 @@ class InventoryCache:
                 or tagged + checked + len(pending) != len(listing.media)
                 or (sealed and pending)):
             return None
+        if len(set(pending)) != len(pending):
+            return None
         self.updated[relative] = cached
         return DirectoryIndex(pending, tagged, checked, sealed)
 
