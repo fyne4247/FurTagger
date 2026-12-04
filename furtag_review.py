@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from furtag_settings import atomic_write_text
+from furtag_scan_io import DiskScanStopped, write_scan_output
 
 REVIEW_FILE = ".furtag_review.json"
 
@@ -96,9 +97,12 @@ class ReviewQueue:
                 "items": [it.to_dict() for it in self.items.values()],
             }
             try:
-                atomic_write_text(
-                    self.path, json.dumps(payload, ensure_ascii=False, indent=2))
+                write_scan_output(
+                    self.path, "Pending review queue", lambda: atomic_write_text(
+                        self.path, json.dumps(payload, ensure_ascii=False, indent=2)))
                 self._dirty = False
+            except DiskScanStopped:
+                raise
             except OSError:
                 pass
 

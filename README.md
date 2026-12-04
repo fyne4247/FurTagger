@@ -122,7 +122,17 @@ because this mode does not use it.
 The most recently selected folder is restored when the GUI opens, but it is
 not indexed automatically. Click **Index** (or choose/drop a different folder)
 when you are ready, so opening FurTag cannot immediately walk a large external
-volume.
+volume. **Start** checks the current files and settings before reusing that
+preview. FurTag keeps an inventory beside its settings for later launches and
+checks for changes before reusing a folder's entries. **Full reindex** rebuilds
+the inventory from disk and still honors existing ledgers and sidecars.
+
+If a drive fills during a folder scan, FurTag pauses both lookup queues and
+shows the drive and the output it could not save. Free up space and choose
+**Retry** to retry that write with the result already fetched. **End run**
+stops the scan and lists the unsaved outputs in the Issues panel. The CLI
+offers the same choice in an interactive terminal and stops on a full drive
+when it cannot ask for input.
 
 Hydrus review pages are configured persistently on the GUI's **Settings →
 Hydrus** tab. The CLI uses those saved settings; it no longer asks for a shared

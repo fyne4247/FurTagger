@@ -157,6 +157,7 @@ class PdfMetaDialog(QDialog):
                 comic_edit.text(), creator_edit.text(), pdf.stem)
         return out
 
+from furtag_scan_io import DiskSpaceRequest
 from furtag import (
     TagIntegrator, prompt_for_pdf_dpi, _nuke_candidates, _pdf_render_candidates,
     _is_furtag_sidecar, LEDGER_FILE, DUPLICATES_FILE,
@@ -188,6 +189,8 @@ class QtEventBridge(QObject):
     log_line = Signal(str)
     inventory_ready = Signal(object)
     inventory_failed = Signal(object)
+    disk_space_required = Signal(object)
+    pdf_choices_required = Signal(object)
     review_changed = Signal(int)
 
 
@@ -199,26 +202,46 @@ class QtObserver:
         self.bridge.event.emit(event)
 
 
+class PdfChoicesRequest:
+    def __init__(self, jobs: List[Path]) -> None:
+        self.jobs = jobs
+        self.ready = threading.Event()
+        self.choices = None
+
+
 class ScanWorker(QThread):
     def __init__(self, integrator: TagIntegrator, root: Path,
                  options: RunOptions, cancel_event: threading.Event,
-                 bridge: QtEventBridge) -> None:
+                 bridge: QtEventBridge, preview: Optional[dict]) -> None:
         super().__init__()
         self.integrator = integrator
         self.root = root
         self.options = options
         self.cancel_event = cancel_event
         self.bridge = bridge
+        self.preview = preview
+
+    def _prepare_pdf(self, jobs: List[Path]):
+        request = PdfChoicesRequest(jobs)
+        self.bridge.pdf_choices_required.emit(request)
+        while not self.cancel_event.is_set():
+            if request.ready.wait(0.1):
+                return request.choices
+        return None
 
     def run(self) -> None:
         try:
             observer = QtObserver(self.bridge)
+            preview, self.preview = self.preview, None
             summary = self.integrator.run(
                 self.root,
                 options=self.options,
                 observer=observer,
                 cancel_event=self.cancel_event,
                 use_terminal_display=False,
+                preview=preview,
+                prepare_pdf=self._prepare_pdf,
+                on_disk_full=self.bridge.disk_space_required.emit,
             )
             self.bridge.finished.emit(summary)
         except Exception as e:
@@ -588,16 +611,17 @@ class HydrusScanPanel(QWidget):
 
 class DiscoverWorker(QThread):
     def __init__(self, integrator: TagIntegrator, root: Path,
-                 bridge: QtEventBridge, generation: int) -> None:
+                 bridge: QtEventBridge, generation: int, full_reindex: bool) -> None:
         super().__init__()
         self.integrator = integrator
         self.root = root
         self.bridge = bridge
         self.generation = generation
+        self.full_reindex = full_reindex
 
     def run(self) -> None:
         try:
-            inv = self.integrator.discover(self.root)
+            inv = self.integrator.discover(self.root, full_reindex=self.full_reindex)
             self.bridge.inventory_ready.emit(
                 (self.generation, self.root, inv))
         except Exception as e:
@@ -1406,6 +1430,10 @@ class MainWindow(QMainWindow):
         self.bridge.failed.connect(self._on_failed)
         self.bridge.inventory_ready.connect(self._on_inventory)
         self.bridge.inventory_failed.connect(self._on_inventory_failed)
+        self.bridge.pdf_choices_required.connect(self._on_pdf_choices)
+        self.bridge.disk_space_required.connect(self._on_disk_space)
+        self._disk_request: Optional[DiskSpaceRequest] = None
+        self._disk_dialog: Optional[QDialog] = None
         self._closing = False
         self._review_count = 0
         # Both are read while the UI is built, so they must exist first.
@@ -1542,10 +1570,15 @@ class MainWindow(QMainWindow):
             "you to press this, so a large library does not tie up the window "
             "on every start.")
         self.index_btn.setEnabled(False)
-        self.index_btn.clicked.connect(self._begin_discovery)
+        self.index_btn.clicked.connect(lambda: self._begin_discovery())
+        self.full_index_btn = QPushButton("Full reindex")
+        self.full_index_btn.setToolTip("Rebuild the folder index using the files on disk.")
+        self.full_index_btn.setEnabled(False)
+        self.full_index_btn.clicked.connect(lambda: self._begin_discovery(full_reindex=True))
         folder_row.addWidget(self.drop, stretch=1)
         folder_row.addWidget(self.browse_btn)
         folder_row.addWidget(self.index_btn)
+        folder_row.addWidget(self.full_index_btn)
         folder_lay.addLayout(folder_row)
 
         recent_row = QHBoxLayout()
@@ -2064,10 +2097,11 @@ class MainWindow(QMainWindow):
             self.inventory_label.setText(
                 "Not indexed yet — press Index to count what is here.")
             self.index_btn.setEnabled(True)
+            self.full_index_btn.setEnabled(True)
             return
         self._begin_discovery()
 
-    def _begin_discovery(self) -> None:
+    def _begin_discovery(self, *, full_reindex: bool = False) -> None:
         """Index the selected folder on a worker thread."""
         if not self.folder or not self.folder.is_dir():
             return
@@ -2090,7 +2124,7 @@ class MainWindow(QMainWindow):
         self._overlay_hydrus_identity(s)
         self.integrator.apply_settings(s)
         worker = DiscoverWorker(
-            self.integrator, self.folder, self.bridge, generation)
+            self.integrator, self.folder, self.bridge, generation, full_reindex)
         self.discover_workers.append(worker)
         worker.finished.connect(
             lambda worker=worker: self._discovery_finished(worker))
@@ -2157,6 +2191,7 @@ class MainWindow(QMainWindow):
             return
         self.browse_btn.setEnabled(not indexing)
         self.index_btn.setEnabled(not indexing and self.folder is not None)
+        self.full_index_btn.setEnabled(not indexing and self.folder is not None)
         self.drop.setEnabled(not indexing)
         self.recent_folders.setEnabled(not indexing)
         self.clear_recents_btn.setEnabled(
@@ -2206,24 +2241,7 @@ class MainWindow(QMainWindow):
         opts.pdf_dpi = s.pdf.pdf_dpi
         opts.settings_override = s
 
-        # PDF quality + comic/artist tags only when rendering is enabled AND
-        # jobs remain. Re-discover under current settings so a disabled PDF
-        # toggle is honored even if inventory was built while rendering was on.
-        inv = self.inventory or {}
-        pdf_jobs = inv.get("pdf_jobs") or []
-        if s.pdf.pdf_enabled and pdf_jobs:
-            dpi, ok = QInputDialog.getInt(
-                self, "PDF quality",
-                f"{len(pdf_jobs)} PDF(s) need rendering.\nDPI:",
-                value=s.pdf.pdf_dpi, minValue=72, maxValue=2400)
-            if not ok:
-                return
-            opts.pdf_dpi = dpi
-            meta_dlg = PdfMetaDialog(self, list(pdf_jobs))
-            if meta_dlg.exec() != QDialog.DialogCode.Accepted:
-                return
-            opts.pdf_meta = meta_dlg.meta_map()
-
+        preview, self.inventory = self.inventory, None
         self.cancel_event = threading.Event()
         self._set_running(True)
         self.summary_label.setText("")
@@ -2231,8 +2249,76 @@ class MainWindow(QMainWindow):
         self.issues.clear()
         self._log(f"Starting scan of {self.folder}")
         self.scan_worker = ScanWorker(
-            self.integrator, self.folder, opts, self.cancel_event, self.bridge)
+            self.integrator, self.folder, opts, self.cancel_event, self.bridge, preview)
         self.scan_worker.start()
+
+    @Slot(object)
+    def _on_pdf_choices(self, request: PdfChoicesRequest) -> None:
+        try:
+            if self.cancel_event.is_set():
+                return
+            opts = self.scan_worker.options
+            dpi, ok = QInputDialog.getInt(
+                self, "PDF quality",
+                f"{len(request.jobs)} PDF(s) need rendering.\nDPI:",
+                value=opts.pdf_dpi, minValue=72, maxValue=2400)
+            if ok and not self.cancel_event.is_set():
+                dialog = PdfMetaDialog(self, request.jobs)
+                if dialog.exec() == QDialog.DialogCode.Accepted:
+                    request.choices = dpi, dialog.meta_map()
+        finally:
+            request.ready.set()
+
+    @Slot(object)
+    def _on_disk_space(self, request: DiskSpaceRequest) -> None:
+        if self.cancel_event.is_set():
+            request.answer(False)
+            return
+        self._disk_request = request
+        if self._disk_dialog is None:
+            dialog = QDialog(self)
+            dialog.setWindowTitle("Drive full")
+            dialog.setWindowModality(Qt.WindowModality.WindowModal)
+            layout = QVBoxLayout(dialog)
+            self._disk_label = QLabel()
+            self._disk_label.setTextFormat(Qt.TextFormat.PlainText)
+            self._disk_label.setWordWrap(True)
+            self._disk_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            layout.addWidget(self._disk_label)
+            buttons = QDialogButtonBox()
+            self._disk_retry = buttons.addButton(
+                "Retry", QDialogButtonBox.ButtonRole.ActionRole)
+            buttons.addButton("End run", QDialogButtonBox.ButtonRole.RejectRole)
+            self._disk_retry.clicked.connect(self._retry_disk_write)
+            buttons.rejected.connect(dialog.reject)
+            dialog.rejected.connect(self._end_disk_run)
+            layout.addWidget(buttons)
+            self._disk_dialog = dialog
+        self._disk_label.setText(
+            f"Drive {request.drive} is full.\n\n"
+            f"Could not save {request.result.lower()} at:\n{request.path}\n\n"
+            "Both lookup queues are paused. Free up space and choose Retry, "
+            "or choose End run.")
+        self._disk_retry.setEnabled(True)
+        self._disk_dialog.show()
+
+    def _retry_disk_write(self) -> None:
+        self._disk_retry.setEnabled(False)
+        self._disk_label.setText("Retrying the failed write…")
+        if self._disk_request is not None:
+            self._disk_request.answer(True)
+
+    def _end_disk_run(self) -> None:
+        self.cancel_event.set()
+        if self._disk_request is not None:
+            self._disk_request.answer(False)
+
+    def _close_disk_dialog(self) -> None:
+        self._disk_request = None
+        if self._disk_dialog is not None:
+            dialog, self._disk_dialog = self._disk_dialog, None
+            dialog.hide()
+            dialog.deleteLater()
 
     def _cancel(self) -> None:
         self.cancel_event.set()
@@ -2241,7 +2327,10 @@ class MainWindow(QMainWindow):
         self.cancel_btn.setEnabled(False)
 
     def _set_running(self, running: bool) -> None:
-        self.start_btn.setEnabled(not running)
+        self.start_btn.setEnabled(not running and (
+            self._scan_source() == "hydrus" or self.folder is not None))
+        self.index_btn.setEnabled(not running and self.folder is not None)
+        self.full_index_btn.setEnabled(not running and self.folder is not None)
         self.hydrus_panel.setEnabled(not running)
         # The tab bar is the mode switch now: changing modes mid-run would
         # point Cancel and the summary at a scan that is not the live one.
@@ -2261,6 +2350,9 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_event(self, event: RunEvent) -> None:
+        if event.kind == "disk_space_resolved":
+            self._close_disk_dialog()
+            return
         if event.kind == "issue":
             self._add_issue(event.message)
             return
@@ -2268,6 +2360,10 @@ class MainWindow(QMainWindow):
             # Informational/success (BF-12) — run log only, not the issue pane.
             if event.message:
                 self._log(event.message)
+            return
+        if event.kind == "folder_ready":
+            self.inventory_label.setText(
+                f"To process: {event.total}  ·  PDFs to render: {event.extra['pdf_jobs']}")
             return
         if event.kind == "index_progress":
             # Indexing runs before a scan, so it owns the inventory line.
@@ -2332,6 +2428,7 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_finished(self, summary: ScanSummary) -> None:
+        self._close_disk_dialog()
         self._set_running(False)
         self._set_source_totals(summary.source_hits)
         if self._scan_source() == "hydrus":
@@ -2344,15 +2441,22 @@ class MainWindow(QMainWindow):
             if self._closing and not self.discover_workers:
                 self.close()
             return
-        label = "CANCELLED" if summary.cancelled else "DONE"
+        if summary.stop_reason == "disk_full":
+            label = "STOPPED — drive full"
+        else:
+            label = "CANCELLED" if summary.cancelled else "DONE"
         self.summary_label.setText(
             f"{label}: tagged {summary.tagged} · unmatched {summary.unmatched} · "
-            f"duplicates {summary.duplicates} · pending review {summary.pending_review}")
+            f"duplicates {summary.duplicates} · pending review {summary.pending_review}"
+            + (f" · unsaved outputs {len(summary.unsaved_outputs)}"
+               if summary.unsaved_outputs else ""))
         self._log(self.summary_label.text())
+        for output in summary.unsaved_outputs:
+            self._add_issue(f"Could not save {output}")
         # Authoritative count at end of run — reconcile the event-driven tally.
         self._review_count = summary.pending_review
         self._set_review_badge(self._review_count)
-        if self.settings.output.show_run_stats_dialog:
+        if self.settings.output.show_run_stats_dialog and not summary.unsaved_outputs:
             QMessageBox.information(
                 self, "FurTag run stats", self._run_stats_text(summary))
         if self._closing and not self.discover_workers:
@@ -2395,6 +2499,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_failed(self, msg: str) -> None:
+        self._close_disk_dialog()
         self._set_running(False)
         self._add_issue(msg)
         QMessageBox.critical(self, "Error", msg)
@@ -2456,6 +2561,7 @@ class MainWindow(QMainWindow):
         self.summary_label.setText("")
         self.start_btn.setEnabled(False)
         self.index_btn.setEnabled(False)
+        self.full_index_btn.setEnabled(False)
 
     def _reveal(self) -> None:
         if self.folder and self.folder.is_dir():

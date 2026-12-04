@@ -65,6 +65,7 @@ import sys
 import threading
 import time
 from copy import deepcopy
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from io import BytesIO
@@ -86,13 +87,18 @@ from furtag_settings import (
     ScanSummary,
     Settings,
     SettingsStore,
+    atomic_write_bytes,
     atomic_write_text,
     normalize_hydrus_scan,
     render_sidecar_name,
     resolve_settings_path,
 )
 from furtag_events import NullObserver, RunEvent, RunObserver, TerminalObserver
+from furtag_inventory import (
+    DirectoryIndex, FolderInventory, InventoryCache, file_version, inventory_tree,
+)
 from furtag_review import PendingReview, ReviewQueue
+from furtag_scan_io import DiskScanStopped, DiskSpaceRequest, ScanWrites, scan_writes, write_scan_output
 from furtag_credentials import CredentialStore, SECRET_FIELDS, redact_secrets
 from furtag_urls import UrlWritePolicy
 from furtag_hydrus import (
@@ -934,6 +940,7 @@ class Ledger:
         self.dir = dir_path
         self.path = dir_path / LEDGER_FILE
         self.records: Dict[str, Dict] = {}
+        self.observed_files: Dict[str, Tuple[int, int, int]] = {}
         self.dir_count: Optional[int] = None
         self.dir_size: Optional[int] = None
         self.dir_manifest: Optional[str] = None
@@ -982,6 +989,11 @@ class Ledger:
         """
         rec = self.records.get(name)
         if not rec or rec.get("size") != size:
+            return None
+        observed = self.observed_files.get(name)
+        stored_version = rec.get("file_version")
+        if (observed is not None and isinstance(stored_version, list)
+                and stored_version != list(observed)):
             return None
         stored_ns = rec.get("mtime_ns")
         if stored_ns is not None and mtime_ns is not None:
@@ -1085,6 +1097,8 @@ class Ledger:
             }
             if mtime_ns is not None:
                 row["mtime_ns"] = int(mtime_ns)
+            if name in self.observed_files:
+                row["file_version"] = list(self.observed_files[name])
             self.records[name] = row
             self._dirty += 1
 
@@ -1238,6 +1252,8 @@ class Ledger:
                     LEDGER_METADATA_VERSION if metadata_version is None
                     else int(metadata_version)),
             }
+            if name in self.observed_files:
+                record["file_version"] = list(self.observed_files[name])
             if mtime_ns is not None:
                 record["mtime_ns"] = int(mtime_ns)
             elif previous.get("mtime_ns") is not None:
@@ -1392,7 +1408,8 @@ class Ledger:
 
     def save(self) -> None:
         with self._lock:
-            if self._dirty == 0 and self.path.exists():
+            if self._dirty == 0 and (self.path.exists() or
+                                     (not self.records and self.dir_count is None)):
                 return
             try:
                 payload: Dict = {
@@ -1412,9 +1429,12 @@ class Ledger:
                         "sidecar_format": self.dir_sidecar_format,
                         "output_policy_hash": self.dir_output_policy_hash,
                     }
-                atomic_write_text(
-                    self.path, json.dumps(payload, ensure_ascii=False, indent=0))
+                write_scan_output(
+                    self.path, "Scan ledger", lambda: atomic_write_text(
+                        self.path, json.dumps(payload, ensure_ascii=False, indent=0)))
                 self._dirty = 0
+            except DiskScanStopped:
+                raise
             except Exception as e:
                 notify(f"⚠️  Couldn't write ledger {self.path}: {e}")
 
@@ -1443,8 +1463,14 @@ class LedgerManager:
             return list(self._ledgers.values())
 
     def save_all(self) -> None:
+        stopped = None
         for led in self.touched():
-            led.save()
+            try:
+                led.save()
+            except DiskScanStopped as error:
+                stopped = error
+        if stopped is not None:
+            raise stopped
 
 
 # ── PDF → per-page PNGs ──────────────────────────────────────────────────────
@@ -1473,9 +1499,11 @@ def _normalize_pdf_meta(comic: Optional[str], creator: Optional[str],
 def _write_pdf_meta(out_dir: Path, meta: Dict[str, str]) -> None:
     """Persist comic/creator next to rendered pages for later runs."""
     try:
-        atomic_write_text(
-            out_dir / PDF_META_FILE,
-            json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+        path = out_dir / PDF_META_FILE
+        write_scan_output(path, "PDF metadata", lambda: atomic_write_text(
+            path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n"))
+    except DiskScanStopped:
+        raise
     except OSError as e:
         notify(f"⚠️  Couldn't write {PDF_META_FILE} in {out_dir.name}: {e}")
 
@@ -1538,7 +1566,8 @@ def convert_pdf(pdf_path: Path, output_root: Path, dpi: int = PDF_DPI,
     fitz = _import_fitz()
     stem = pdf_path.stem
     out_dir = output_root / stem
-    out_dir.mkdir(parents=True, exist_ok=True)
+    write_scan_output(out_dir, f"Page folder for {pdf_path.name}",
+                      lambda: out_dir.mkdir(parents=True, exist_ok=True))
     meta = _normalize_pdf_meta(comic, creator, default_comic=stem)
     _write_pdf_meta(out_dir, meta)
 
@@ -1557,7 +1586,8 @@ def convert_pdf(pdf_path: Path, output_root: Path, dpi: int = PDF_DPI,
             png_path = out_dir / base_name
 
             pix = page.get_pixmap(dpi=dpi)
-            pix.save(png_path)
+            write_scan_output(png_path, "Rendered PDF page", lambda: atomic_write_bytes(
+                png_path, pix.tobytes("png")))
             generated.append(png_path)
 
             if write_sidecars:
@@ -1566,14 +1596,13 @@ def convert_pdf(pdf_path: Path, output_root: Path, dpi: int = PDF_DPI,
                     sc_name = render_sidecar_name(json_pattern, png_path)
                     sc_path = png_path.parent / sc_name
                     payload = {"tags": sorted(tags), "urls": []}
-                    sc_path.write_text(
-                        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                        encoding="utf-8")
+                    contents = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
                 else:
                     sc_name = render_sidecar_name(tag_pattern, png_path)
                     sc_path = png_path.parent / sc_name
-                    sc_path.write_text(
-                        "\n".join(sorted(tags)) + "\n", encoding="utf-8")
+                    contents = "\n".join(sorted(tags)) + "\n"
+                write_scan_output(sc_path, "PDF page sidecar", lambda: atomic_write_text(
+                    sc_path, contents))
     finally:
         doc.close()
     label = meta["comic"]
@@ -1672,7 +1701,8 @@ def write_folder_scan_report(root: Path, summary: ScanSummary) -> str:
         "type": "folder_scan",
         "started_or_finished": stamp,
         "root": str(root),
-        "status": "cancelled" if summary.cancelled else "completed",
+        "status": summary.stop_reason or ("cancelled" if summary.cancelled else "completed"),
+        "unsaved_outputs": summary.unsaved_outputs,
         "tagged": summary.tagged,
         "tagged_images": summary.tagged_images,
         "tagged_videos": summary.tagged_videos,
@@ -1686,10 +1716,12 @@ def write_folder_scan_report(root: Path, summary: ScanSummary) -> str:
         "source_hits": dict(sorted(summary.source_hits.items())),
     }
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(path, json.dumps(payload, ensure_ascii=False,
-                                           indent=2, sort_keys=True) + "\n")
+        write_scan_output(path, "Folder scan report", lambda: atomic_write_text(
+            path, json.dumps(payload, ensure_ascii=False,
+                             indent=2, sort_keys=True) + "\n"))
         return str(path)
+    except DiskScanStopped:
+        raise
     except OSError as e:
         notify(f"⚠️  Couldn't write folder scan report ({e}).")
         return ""
@@ -2216,7 +2248,7 @@ class TagIntegrator(HydrusMixin):
         return hashlib.sha256(encoded).hexdigest()[:32]
 
     @staticmethod
-    def _digest_policy(payload: Dict[str, Any]) -> str:
+    def _digest_policy(payload: Any) -> str:
         encoded = json.dumps(
             payload, ensure_ascii=False, sort_keys=True,
             separators=(",", ":")).encode("utf-8")
@@ -2320,6 +2352,9 @@ class TagIntegrator(HydrusMixin):
         """
         if search_profile_hash is None:
             search_profile_hash = self.search_profile_hash()
+        if (self.write_sidecars and (present is None or ".furtag-tmp" in present)
+                and self._sidecar_write_marker(path).exists()):
+            return False
         fn = path.name
         mtime_ns = getattr(st, "st_mtime_ns", None)
         note_backfill = (
@@ -2341,7 +2376,8 @@ class TagIntegrator(HydrusMixin):
         # only the sidecar sink; it cannot hide a stale search profile, a
         # pending hash/search, or an incomplete Hydrus write.
         if (has_sidecar and not is_pdf_page and not note_backfill
-                and (rec is None or rec.get("status") == "sidecar_only")):
+                and (fn not in ledger.records
+                     or (rec is not None and rec.get("status") == "sidecar_only"))):
             return True
 
         status = ledger.status_for(
@@ -2349,7 +2385,8 @@ class TagIntegrator(HydrusMixin):
             self.direct_notes_effective(),
             search_profile_hash=search_profile_hash,
             mtime_ns=mtime_ns,
-            decoder_profile=self.decoder_profile())
+            decoder_profile=(self.decoder_profile()
+                             if rec and rec.get("status") == "unreadable" else None))
         if status is None or status not in RESOLVED_LEDGER_STATUSES:
             return False
 
@@ -3707,33 +3744,48 @@ class TagIntegrator(HydrusMixin):
 
     @staticmethod
     def _append_lines(path: Path, lines: Set[str]) -> Optional[int]:
-        """Append only lines not already present. Returns count written."""
-        try:
-            existing = set(path.read_text("utf-8").splitlines()) if path.exists() else set()
-            diff = sorted(l for l in lines if l and l not in existing)
+        """Add missing lines through atomic replacement, preserving old bytes."""
+        if path.is_symlink():
+            path = path.resolve()
+
+        def append() -> int:
+            try:
+                old = path.read_bytes()
+            except FileNotFoundError:
+                old = b""
+            existing = set(old.decode("utf-8").splitlines())
+            diff = sorted(line for line in lines if line and line not in existing)
             if not diff:
                 return 0
-            with path.open("a", encoding="utf-8") as f:
-                for line in diff:
-                    f.write(line + "\n")
+            separator = b"\n" if old and not old.endswith((b"\n", b"\r")) else b""
+            atomic_write_bytes(
+                path, old + separator + ("\n".join(diff) + "\n").encode("utf-8"))
             return len(diff)
+
+        try:
+            return write_scan_output(path, "Text sidecar", append)
+        except DiskScanStopped:
+            raise
         except Exception as e:
             notify(f"❌ Write failed for {path.name}: {e}")
             return None
+
+    @staticmethod
+    def _sidecar_write_marker(media: Path) -> Path:
+        key = hashlib.sha256(os.fsencode(media.name)).hexdigest()
+        return media.parent / ".furtag-tmp" / (key + ".sidecars-pending")
 
     def _write_sidecar_results(self, media: Path, tags: Set[str],
                                urls: Set[str]) -> bool:
         """Write an already-cleaned result payload without touching Hydrus."""
         if not tags and not urls:
-            # Nothing to record. Creating an empty ``{"tags": [], "urls": []}``
-            # would make has_sidecar() true forever, so index() would count the
-            # file as already tagged and never retry it. Leave any existing
-            # sidecar (and its content) exactly as it is.
             return True
         fmt = (self.settings.output.sidecar_format or "txt").lower()
+        marker = self._sidecar_write_marker(media)
         if fmt == "json":
             path = self.json_sidecar_path(media)
-            try:
+
+            def write_json() -> None:
                 existing_tags: Set[str] = set()
                 existing_urls: Set[str] = set()
                 if path.exists():
@@ -3741,26 +3793,47 @@ class TagIntegrator(HydrusMixin):
                     if isinstance(data, dict):
                         existing_tags = set(data.get("tags") or [])
                         existing_urls = set(data.get("urls") or [])
-                merged_tags = sorted((existing_tags | tags) - {""})
-                merged_urls = sorted((existing_urls | urls) - {""})
-                payload = {"tags": merged_tags, "urls": merged_urls}
+                payload = {
+                    "tags": sorted((existing_tags | tags) - {""}),
+                    "urls": sorted((existing_urls | urls) - {""}),
+                }
                 atomic_write_text(
-                    path,
-                    json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+                    path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+            try:
+                write_scan_output(path, "JSON sidecar", write_json)
+                write_scan_output(marker, "Sidecar completion", lambda: marker.unlink(missing_ok=True))
+            except DiskScanStopped:
+                raise
             except Exception as e:
                 notify(f"❌ Write failed for {path.name}: {e}")
                 return False
             return True
-        complete = True
-        if tags:
-            complete = (
-                self._append_lines(self.tag_sidecar_path(media), tags)
-                is not None) and complete
-        if urls:
-            complete = (
-                self._append_lines(self.url_sidecar_path(media), urls)
-                is not None) and complete
-        return complete
+
+        # If the first output succeeds and the second cannot be written, a
+        # later launch must not mistake that first file for a completed match.
+        if tags and urls and not marker.exists():
+            try:
+                write_scan_output(
+                    marker, f"Tag and URL sidecars for {media.name}",
+                    lambda: atomic_write_text(marker, "Tag and URL writes pending\n"))
+            except DiskScanStopped:
+                raise
+            except OSError as e:
+                notify(f"❌ Couldn't start sidecar output for {media.name}: {e}")
+                return False
+        if tags and self._append_lines(self.tag_sidecar_path(media), tags) is None:
+            return False
+        if urls and self._append_lines(self.url_sidecar_path(media), urls) is None:
+            return False
+        try:
+            write_scan_output(marker, "Sidecar completion", lambda: marker.unlink(missing_ok=True))
+        except DiskScanStopped:
+            raise
+        except OSError as e:
+            notify(f"❌ Couldn't finish sidecar output for {media.name}: {e}")
+            return False
+        return True
 
     @staticmethod
     def _pdf_page_base_tags(media: Path) -> Set[str]:
@@ -3788,11 +3861,11 @@ class TagIntegrator(HydrusMixin):
         root = self._furarchiver_scan_root
         if root is None:
             return None
-        current = media.parent.resolve()
-        try:
-            current.relative_to(root)
-        except ValueError:
-            return None
+        current = media.parent
+        if not current.is_relative_to(root):
+            current = current.resolve()
+            if not current.is_relative_to(root):
+                return None
         while True:
             if current not in self._furarchiver_marker_cache:
                 self._furarchiver_marker_cache[current] = (
@@ -4026,7 +4099,7 @@ class TagIntegrator(HydrusMixin):
         ) or ledger_status == "hydrus_deleted"
 
         completed = 0
-        for duplicate in duplicates:
+        for i, duplicate in enumerate(duplicates):
             copy_tags = tags
             if canonical.perceptual_only:
                 # Each rendered PDF page already owns its own comic:/page:
@@ -4034,8 +4107,15 @@ class TagIntegrator(HydrusMixin):
                 copy_tags = tags - self._pdf_page_base_tags(canonical.path)
             complete = True
             if self.write_sidecars:
-                complete = self._write_sidecar_results(
-                    duplicate.path, copy_tags, urls)
+                try:
+                    complete = self._write_sidecar_results(
+                        duplicate.path, copy_tags, urls)
+                except DiskScanStopped:
+                    writes = scan_writes.get()
+                    if writes is not None:
+                        for unsaved in duplicates[i + 1:]:
+                            writes.mark_unsaved(unsaved.path, "Duplicate copy sidecars")
+                    return completed
             # Normally this is the canonical's Hydrus SHA-256, which proves
             # the tags already belong to this same byte-identical record. If
             # its earlier push failed, let this copy have one recovery attempt.
@@ -4103,6 +4183,8 @@ class TagIntegrator(HydrusMixin):
         profile = self.search_profile_hash()
         copied_total = 0
         for canonical_path, copies in list(duplicate_groups.items()):
+            if self.cancelled():
+                break
             try:
                 st = canonical_path.stat()
             except OSError:
@@ -4301,14 +4383,16 @@ class TagIntegrator(HydrusMixin):
         """Page-output folder for every PDF under *root* (no rendering)."""
         return {pdf.parent / pdf.stem for pdf in self._find_pdfs(root)}
 
-    def plan_pdf_renders(self, root: Path) -> Tuple[Set[Path], List[Path]]:
+    def plan_pdf_renders(self, root: Path, pdfs: Optional[List[Path]] = None
+                         ) -> Tuple[Set[Path], List[Path]]:
         """Discover PDF page folders and return the PDFs that still need rendering.
 
         The caller launches `render_pdf_jobs` in a background worker, while
         excluding those jobs' output folders from its initial index so a
         half-written page can never enter the pipeline.
         """
-        pdfs = self._find_pdfs(root)
+        if pdfs is None:
+            pdfs = self._find_pdfs(root)
         if not pdfs:
             return set(), []
 
@@ -4342,6 +4426,8 @@ class TagIntegrator(HydrusMixin):
                 return False
             if (source.get("size") != st.st_size
                     or source.get("mtime_ns") != st.st_mtime_ns
+                    or (source.get("file_version") is not None
+                        and source["file_version"] != list(file_version(st)))
                     or not pages):
                 return False
             return all(
@@ -4417,6 +4503,7 @@ class TagIntegrator(HydrusMixin):
             creator = entry.get("creator") if isinstance(entry, dict) else None
             while True:
                 try:
+                    source_before = pdf.stat()
                     out = self.settings.output
                     pdf_generated = convert_pdf(
                         pdf, pdf.parent, attempt_dpi,
@@ -4433,19 +4520,31 @@ class TagIntegrator(HydrusMixin):
                         pdf_generated = []
                     else:
                         st = pdf.stat()
-                        atomic_write_text(
-                            pdf.parent / pdf.stem / PDF_COMPLETE_FILE,
-                            json.dumps({
-                                "version": 1,
-                                "source": {
-                                    "size": st.st_size,
-                                    "mtime_ns": st.st_mtime_ns,
-                                },
-                                "dpi": attempt_dpi,
-                                "pages": [path.name for path in pdf_generated],
-                            }, ensure_ascii=False, indent=2) + "\n")
+                        if ((st.st_size, st.st_mtime_ns, file_version(st)) !=
+                                (source_before.st_size, source_before.st_mtime_ns,
+                                 file_version(source_before))):
+                            raise OSError("PDF changed during rendering")
+                        manifest = pdf.parent / pdf.stem / PDF_COMPLETE_FILE
+                        payload = {
+                            "version": 1,
+                            "source": {
+                                "size": st.st_size,
+                                "mtime_ns": st.st_mtime_ns,
+                                "file_version": list(file_version(st)),
+                            },
+                            "dpi": attempt_dpi,
+                            "pages": [path.name for path in pdf_generated],
+                        }
+                        write_scan_output(
+                            manifest, "PDF completion record", lambda: atomic_write_text(
+                                manifest, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"))
+                    break
+                except DiskScanStopped:
+                    self._clear_partial_pdf_render(pdf)
+                    pdf_generated = []
                     break
                 except Exception as e:
+                    pdf_generated = []
                     oversized = "overly large image" in str(e).lower()
                     next_dpi = max(72, attempt_dpi // 2)
                     if oversized and next_dpi < attempt_dpi:
@@ -4466,7 +4565,7 @@ class TagIntegrator(HydrusMixin):
 
     @staticmethod
     def _media_kind(fn: str) -> Optional[str]:
-        ext = Path(fn).suffix.lower()
+        ext = os.path.splitext(fn)[1].lower()
         if ext in IMG_EXTS:
             return "image"
         if ext in VIDEO_EXTS:
@@ -4510,12 +4609,12 @@ class TagIntegrator(HydrusMixin):
                     sidecar_st.st_size,
                     sidecar_st.st_mtime_ns,
                 ))
+            if (present is None or ".furtag-tmp" in present) and self._sidecar_write_marker(media).exists():
+                sidecars.append((".sidecars-pending", 0, 0))
             archive = self._furarchiver_archive_for(media)
             if archive is None:
-                # Preserve pre-feature manifests byte-for-byte for ordinary
-                # folders; only real FurArchiver exports should reopen.
                 entries.append((
-                    name, st.st_size, st.st_mtime_ns, sorted(sidecars)))
+                    name, st.st_size, st.st_mtime_ns, file_version(st), sorted(sidecars)))
                 continue
             archive_aux: List[Tuple[str, int, int]] = []
             description_path = self._furarchiver_description_path(
@@ -4529,7 +4628,7 @@ class TagIntegrator(HydrusMixin):
                 archive_aux.append((
                     auxiliary.name, aux_st.st_size, aux_st.st_mtime_ns))
             entries.append((
-                name, st.st_size, st.st_mtime_ns, sorted(sidecars),
+                name, st.st_size, st.st_mtime_ns, file_version(st), sorted(sidecars),
                 FURARCHIVER_METADATA_VERSION, archive.artist,
                 sorted(archive_aux)))
         encoded = json.dumps(
@@ -4538,7 +4637,9 @@ class TagIntegrator(HydrusMixin):
 
     def index(self, root: Path, ledger_mgr: LedgerManager,
               pdf_page_dirs: Set[Path],
-              excluded_dirs: Optional[Set[Path]] = None
+              excluded_dirs: Optional[Set[Path]] = None, *,
+              inventory: Optional[FolderInventory] = None,
+              cache: Optional[InventoryCache] = None
               ) -> Tuple[List[FileItem], Set[Path]]:
         """Walk the tree once and return the files that actually need work,
         videos first, plus the set of directories that needed a per-file check
@@ -4556,8 +4657,6 @@ class TagIntegrator(HydrusMixin):
         ledger alone rules them out on a re-run."""
         print("📂 Scanning folder tree…")
         media = tagged = seen = skipped_dirs = 0
-        scanned_dirs = 0
-        discovered_media = 0
         items: List[FileItem] = []
         candidate_dirs: Set[Path] = set()
 
@@ -4568,84 +4667,81 @@ class TagIntegrator(HydrusMixin):
         direct_notes = self.direct_notes_effective()
         sidecars_req = bool(self.write_sidecars)
         sidecar_format = self.sidecar_format_key()
+        decoder = self.decoder_profile()
+        index_policies = {
+            page_dir: self._digest_policy([
+                profile, output_policy, direct_notes, decoder, page_dir])
+            for page_dir in (False, True)
+        }
 
-        for dp, dirs, files in os.walk(root):
-            scanned_dirs += 1
-            _prune_hidden_walk_dirs(dirs)
-            dp_path = Path(dp)
-            if excluded_dirs:
-                dirs[:] = [d for d in dirs if dp_path / d not in excluded_dirs]
-
-            # One listing serves both the media filter and every sidecar
-            # existence question below, so no sibling needs its own stat.
-            # Directories count too: `.exists()` succeeded for them before,
-            # so including them keeps the manifest digest bit-identical and
-            # existing directory seals valid.
-            present = set(files) | set(dirs)
-            media_files = [fn for fn in sorted(files)
-                           if not fn.startswith(".") and self._media_kind(fn)]
-            discovered_media += len(media_files)
-            if scanned_dirs % 25 == 0:
-                # The GUI shows a static "Indexing…" otherwise, which on a
-                # 150k-file library is indistinguishable from a hang.
-                notify_progress(
-                    "index_progress", index=scanned_dirs,
-                    total=discovered_media, current=dp_path.name)
-                if sys.stdout.isatty():
-                    sys.stdout.write(
-                        f"\r  indexed {scanned_dirs:,} folders · "
-                        f"{discovered_media:,} media found")
-                    sys.stdout.flush()
-            if not media_files:
+        if inventory is None:
+            inventory = self._inventory_tree(root)
+        skipped_paths: Set[Path] = set()
+        for dp_path, listing in inventory.directories.items():
+            if ((excluded_dirs and dp_path in excluded_dirs)
+                    or dp_path.parent in skipped_paths):
+                skipped_paths.add(dp_path)
                 continue
-
+            if not listing.media:
+                continue
             dir_ledger = ledger_mgr.get(dp_path)
-
-            stats: Dict[str, os.stat_result] = {}
-            total_size = 0
-            for fn in media_files:
-                try:
-                    st = (dp_path / fn).stat()
-                except OSError:
-                    continue
-                stats[fn] = st
-                total_size += st.st_size
+            stats = listing.media
+            dir_ledger.observed_files = {
+                name: file_version(st) for name, st in stats.items()}
             count = len(stats)
-            manifest = self._directory_manifest(dp_path, stats, present=present)
-            if count and dir_ledger.fingerprint_matches(
-                    count, total_size, manifest,
-                    direct_notes,
-                    search_profile_hash=profile,
-                    sidecars_required=sidecars_req,
-                    sidecar_format=sidecar_format,
-                    output_policy_hash=output_policy):
-                media += count
-                seen += count
-                skipped_dirs += 1
-                continue   # whole folder unchanged since it was last fully processed
+            total_size = sum(st.st_size for st in stats.values())
+            present = listing.names
 
+            # A duplicate seal can depend on a canonical in another folder.
+            has_duplicate_links = any(
+                isinstance(record, dict) and record.get("status") == "duplicate"
+                for record in dir_ledger.records.values())
+            reusable = (cache is not None and listing.verifiable
+                        and not has_duplicate_links
+                        and self._furarchiver_archive_for(dp_path / "_") is None)
+            relative = str(dp_path.relative_to(root))
+            pdf_page_dir = dp_path in pdf_page_dirs
+            index_policy = index_policies[pdf_page_dir]
+            indexed = cache.reuse(relative, listing, index_policy) if reusable else None
+
+            if indexed is None:
+                manifest = self._directory_manifest(dp_path, stats, present=present)
+                if not has_duplicate_links and dir_ledger.fingerprint_matches(
+                        count, total_size, manifest, direct_notes,
+                        search_profile_hash=profile,
+                        sidecars_required=sidecars_req,
+                        sidecar_format=sidecar_format,
+                        output_policy_hash=output_policy):
+                    indexed = DirectoryIndex(checked=count, sealed=True)
+                else:
+                    indexed = DirectoryIndex()
+                    for fn, st in stats.items():
+                        p = dp_path / fn
+                        is_pdf_page = pdf_page_dir and p.suffix.lower() == ".png"
+                        if not self.local_path_complete(
+                                p, dir_ledger, st, is_pdf_page=is_pdf_page,
+                                root=root, search_profile_hash=profile,
+                                require_output_complete=False, present=present):
+                            indexed.pending.append(fn)
+                        elif not is_pdf_page and self.has_sidecar(p, present=present):
+                            indexed.tagged += 1
+                        else:
+                            indexed.checked += 1
+                if reusable:
+                    cache.remember(relative, listing.signature, index_policy, indexed)
+
+            media += count
+            seen += indexed.checked
+            tagged += indexed.tagged
+            if indexed.sealed:
+                skipped_dirs += 1
+                continue
             candidate_dirs.add(dp_path)
-            for fn in media_files:
-                st = stats.get(fn)
-                if st is None:
-                    continue
-                media += 1
+            for fn in indexed.pending:
+                st = stats[fn]
                 p = dp_path / fn
                 kind = self._media_kind(fn)
-                is_pdf_page = kind == "image" and p.suffix.lower() == ".png" and p.parent in pdf_page_dirs
-                # Search-complete (may still have pending unmatched import —
-                # that is reconciled without re-search). Finalize seals only
-                # when output is also complete.
-                if self.local_path_complete(
-                        p, dir_ledger, st, is_pdf_page=is_pdf_page,
-                        root=root, search_profile_hash=profile,
-                        require_output_complete=False, present=present):
-                    if self.has_sidecar(p, present=present) and not is_pdf_page:
-                        tagged += 1
-                    else:
-                        seen += 1
-                    continue
-
+                is_pdf_page = pdf_page_dir and p.suffix.lower() == ".png"
                 item = FileItem(path=p, relpath=str(p.relative_to(root)),
                                 size=st.st_size, mtime=st.st_mtime, kind=kind,
                                 ledger=dir_ledger, perceptual_only=is_pdf_page,
@@ -4680,6 +4776,7 @@ class TagIntegrator(HydrusMixin):
             except (OSError, ValueError):
                 continue
             ledger = ledger_mgr.get(path.parent)
+            ledger.observed_files[path.name] = file_version(st)
             if self.local_path_complete(
                     path, ledger, st, is_pdf_page=True,
                     root=root):
@@ -4736,6 +4833,10 @@ class TagIntegrator(HydrusMixin):
                 count += 1
                 total_size += st.st_size
                 stats[fn] = st
+                if (fn in dir_ledger.observed_files
+                        and dir_ledger.observed_files[fn] != file_version(st)):
+                    complete = False
+                    break
                 is_pdf_page = (
                     kind == "image" and p.suffix.lower() == ".png"
                     and p.parent in pdf_page_dirs)
@@ -4924,7 +5025,7 @@ class TagIntegrator(HydrusMixin):
         for path, _ledger, _name, _st, rec in cls._unchanged_records(
                 ledger_mgr,
                 lambda r: r.get("status") == "duplicate" or r.get("duplicate_of"),
-                {"duplicate", "matched"}):
+                {"duplicate", "matched"}, require_direct_notes=False):
             canonical = rec.get("duplicate_of") or "(canonical unknown)"
             md5 = rec.get("md5") or "(hash unavailable)"
             try:
@@ -4937,7 +5038,9 @@ class TagIntegrator(HydrusMixin):
         if not groups:
             if log_path.exists():
                 try:
-                    log_path.unlink()
+                    write_scan_output(log_path, "Duplicate report", log_path.unlink)
+                except DiskScanStopped:
+                    raise
                 except OSError as e:
                     notify(f"⚠️  Couldn't remove stale {DUPLICATES_FILE}: {e}")
             return
@@ -4954,7 +5057,10 @@ class TagIntegrator(HydrusMixin):
             lines += [f"DUPLICATE: {path}" for path in sorted(duplicates, key=_natural_key)]
             lines.append("")
         try:
-            atomic_write_text(log_path, "\n".join(lines))
+            write_scan_output(log_path, "Duplicate report", lambda: atomic_write_text(
+                log_path, "\n".join(lines)))
+        except DiskScanStopped:
+            raise
         except OSError as e:
             notify(f"⚠️  Couldn't write {DUPLICATES_FILE}: {e}")
 
@@ -5259,23 +5365,57 @@ class TagIntegrator(HydrusMixin):
 
     # ── Orchestration ────────────────────────────────────────────────────────
 
-    def discover(self, root: Path, ledger_mgr: Optional[LedgerManager] = None
-                 ) -> Dict:
-        """Read-only discovery: index + PDF plan. No network mutations.
+    def _inventory_tree(self, root: Path) -> FolderInventory:
+        def progress(folders: int, files: int, path: Path) -> None:
+            notify_progress("index_progress", index=folders, total=files,
+                            current=path.name)
+            if sys.stdout.isatty():
+                sys.stdout.write(f"\r  indexed {folders:,} folders · {files:,} media found")
+                sys.stdout.flush()
 
-        Returns a dict with keys: items, candidate_dirs, pdf_page_dirs,
-        pdf_jobs, ledger_mgr, media counts via index side-effects printed.
-        """
+        return inventory_tree(root, self._media_kind, PDF_EXTS, self.cancelled, progress)
+
+    def discover(self, root: Path, ledger_mgr: Optional[LedgerManager] = None,
+                 *, preview: Optional[Dict] = None,
+                 full_reindex: bool = False) -> Dict:
+        """Discover PDF jobs and media together, verifying reused inventory."""
         root = Path(root).resolve()
-        ledger_mgr = ledger_mgr or LedgerManager()
+        self._begin_furarchiver_scan(root)
+        filesystem = self._inventory_tree(root)
+        signatures = filesystem.signatures()
+        policy = (
+            self.settings.pdf.pdf_enabled, self.search_profile_hash(),
+            self.output_policy_hash(), self.direct_notes_effective(),
+            self.decoder_profile(),
+        )
         if self.settings.pdf.pdf_enabled:
-            pdf_page_dirs, pdf_jobs = self.plan_pdf_renders(root)
+            pdf_page_dirs, pdf_jobs = self.plan_pdf_renders(root, filesystem.pdfs)
         else:
-            # Still collect existing page dirs so perceptual_only flags work
-            pdf_page_dirs, pdf_jobs = self.pdf_page_dirs_for(root), []
+            pdf_page_dirs = {pdf.parent / pdf.stem for pdf in filesystem.pdfs}
+            pdf_jobs = []
+        if (not full_reindex and ledger_mgr is None and preview
+                and filesystem.verifiable and preview.get("verifiable")
+                and preview.get("root") == root and preview.get("policy") == policy
+                and preview.get("signatures") == signatures
+                and preview.get("pdf_jobs") == pdf_jobs
+                and preview.get("pdf_page_dirs") == pdf_page_dirs):
+            # The run owns the mutable FileItems and ledger state once it
+            # starts. The GUI hands the preview over once and drops its copy.
+            self._emit("log", message="Folder preview verified and reused.")
+            return preview
+
+        cache = None
+        if self.settings_store is not None and ledger_mgr is None:
+            cache = InventoryCache(
+                self.settings_store.path.parent / "inventory", root,
+                bypass=full_reindex)
+        ledger_mgr = ledger_mgr or LedgerManager()
         pending_pdf_dirs = {pdf.parent / pdf.stem for pdf in pdf_jobs}
         items, candidate_dirs = self.index(
-            root, ledger_mgr, pdf_page_dirs, excluded_dirs=pending_pdf_dirs)
+            root, ledger_mgr, pdf_page_dirs, excluded_dirs=pending_pdf_dirs,
+            inventory=filesystem, cache=cache)
+        if cache is not None and not self.cancelled():
+            cache.save()
         return {
             "root": root,
             "items": items,
@@ -5283,6 +5423,11 @@ class TagIntegrator(HydrusMixin):
             "pdf_page_dirs": pdf_page_dirs,
             "pdf_jobs": pdf_jobs,
             "ledger_mgr": ledger_mgr,
+            "signatures": signatures,
+            "verifiable": filesystem.verifiable and not any(
+                isinstance(record, dict) and record.get("status") == "duplicate"
+                for ledger in ledger_mgr.touched() for record in ledger.records.values()),
+            "policy": policy,
         }
 
     def run(self, root: Path,
@@ -5290,14 +5435,18 @@ class TagIntegrator(HydrusMixin):
             observer: Optional[RunObserver] = None,
             cancel_event: Optional[threading.Event] = None,
             use_terminal_display: bool = True,
-            pdf_dpi: Optional[int] = None) -> ScanSummary:
+            pdf_dpi: Optional[int] = None,
+            preview: Optional[Dict] = None,
+            prepare_pdf: Optional[Callable] = None,
+            on_disk_full: Optional[Callable[[DiskSpaceRequest], None]] = None,
+            ) -> ScanSummary:
         """Full pipeline. Returns ScanSummary. Cooperative cancellation via cancel_event."""
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError("A scan is already running in this process.")
         try:
             return self._run_impl(
                 root, options, observer, cancel_event,
-                use_terminal_display, pdf_dpi)
+                use_terminal_display, pdf_dpi, preview, prepare_pdf, on_disk_full)
         finally:
             self._run_lock.release()
 
@@ -5306,7 +5455,10 @@ class TagIntegrator(HydrusMixin):
                   observer: Optional[RunObserver],
                   cancel_event: Optional[threading.Event],
                   use_terminal_display: bool,
-                  pdf_dpi: Optional[int]) -> ScanSummary:
+                  pdf_dpi: Optional[int], preview: Optional[Dict],
+                  prepare_pdf: Optional[Callable],
+                  on_disk_full: Optional[Callable[[DiskSpaceRequest], None]],
+                  ) -> ScanSummary:
         """Install this run's single observer, then run the pipeline.
 
         Terminal mode wraps a `LiveDisplay` in a `TerminalObserver`; the GUI
@@ -5324,16 +5476,65 @@ class TagIntegrator(HydrusMixin):
             _display = disp
         if options and options.settings_override is not None:
             self.apply_settings(options.settings_override)
+        self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
+        summary = ScanSummary(source_hits={k: 0 for k in (
+            "e621", "inkbunny", "danbooru", "gelbooru", "fluffle",
+            "saucenao", "furarchiver")})
+        self._review_queue = None
+
+        def ask_for_space(request: DiskSpaceRequest) -> None:
+            if on_disk_full is not None:
+                on_disk_full(request)
+            elif use_terminal_display and sys.stdin.isatty():
+                if disp is not None:
+                    disp.close()
+                # Keep Ctrl+C on the main thread effective when the
+                # perceptual worker was the one that ran out of space.
+                def prompt() -> None:
+                    try:
+                        choice = input(
+                            f"Drive {request.drive} is full. Could not save "
+                            f"{request.result.lower()} at {request.path}. "
+                            "Free space and enter R to retry, or Enter to end: ")
+                    except EOFError:
+                        choice = ""
+                    request.answer(choice.strip().lower() == "r")
+                threading.Thread(target=prompt, name="disk-space-prompt", daemon=True).start()
+            else:
+                request.answer(False)
+
+        writes = ScanWrites(self.cancel_event, ask_for_space,
+                            lambda: self._emit("disk_space_resolved"))
+        token = scan_writes.set(writes)
         self._hydrus_start_result_page_run()
         try:
-            summary = self._run_pipeline(
-                root, options, cancel_event, use_terminal_display, pdf_dpi)
-            if self.settings.output.write_folder_json_report:
-                summary.report_path = write_folder_scan_report(root, summary)
-                if summary.report_path:
-                    print(f"🗒️  Folder scan report: {summary.report_path}")
+            try:
+                completed_queues = self._run_pipeline(
+                    root, options, summary, writes, use_terminal_display,
+                    pdf_dpi, preview, prepare_pdf)
+                if self.settings.output.write_folder_json_report and not writes.stopped:
+                    summary.report_path = write_folder_scan_report(root, summary)
+                    if summary.report_path:
+                        print(f"🗒️  Folder scan report: {summary.report_path}")
+            except DiskScanStopped:
+                pass
+            summary.cancelled = self.cancelled()
+            if writes.stopped:
+                summary.stop_reason = "disk_full"
+                summary.unsaved_outputs = sorted(writes.unsaved)
+                queue_on_disk = ReviewQueue(root)
+                queue_on_disk.load()
+                summary.pending_review = len(queue_on_disk)
+                print(f"\n⏹️  STOPPED — drive full. Tagged {summary.tagged}, "
+                      f"unmatched {summary.unmatched}, "
+                      f"{len(summary.unsaved_outputs)} unsaved output(s).")
+                for output in summary.unsaved_outputs:
+                    print(f"  Could not save {output}")
+            elif completed_queues:
+                self._print_folder_summary(summary)
             return summary
         finally:
+            scan_writes.reset(token)
             self._hydrus_finalize_result_page_run()
             self._detach_display()
             _display = prev_display
@@ -5357,26 +5558,15 @@ class TagIntegrator(HydrusMixin):
             self._observer = TerminalObserver(None)
             set_active_observer(self._observer)
 
-    def _run_pipeline(self, root: Path,
-                      options: Optional[RunOptions],
-                      cancel_event: Optional[threading.Event],
-                      use_terminal_display: bool,
-                      pdf_dpi: Optional[int]) -> ScanSummary:
-        if cancel_event is None:
-            self.cancel_event = threading.Event()
-        else:
-            # A caller owns this event. If it was set between worker creation
-            # and pipeline entry, clearing it here would lose the cancellation.
-            self.cancel_event = cancel_event
+    def _run_pipeline(self, root: Path, options: Optional[RunOptions],
+                      summary: ScanSummary, writes: ScanWrites,
+                      use_terminal_display: bool, pdf_dpi: Optional[int],
+                      preview: Optional[Dict], prepare_pdf: Optional[Callable],
+                      ) -> bool:
         self._fatal_network_error = False
         with self._repeated_issue_lock:
             self._repeated_issues.clear()
         self._bind_cancel_to_pacers()
-        summary = ScanSummary(
-            source_hits={k: 0 for k in
-                         ("e621", "inkbunny", "danbooru",
-                          "gelbooru", "fluffle", "saucenao",
-                          "furarchiver")})
 
         # Apply run options onto instance
         if options is not None:
@@ -5386,7 +5576,7 @@ class TagIntegrator(HydrusMixin):
 
         root = Path(root).resolve()
         self._begin_furarchiver_scan(root)
-        discovery = self.discover(root)
+        discovery = self.discover(root, preview=preview)
         root = discovery["root"]
         root_archive = _read_furarchiver_marker(root)
         if root_archive is not None:
@@ -5399,6 +5589,10 @@ class TagIntegrator(HydrusMixin):
         pdf_page_dirs: Set[Path] = discovery["pdf_page_dirs"]
         pdf_jobs: List[Path] = discovery["pdf_jobs"]
         ledger_mgr: LedgerManager = discovery["ledger_mgr"]
+        summary.total_items = len(items)
+        if self.cancelled():
+            return False
+        self._emit("folder_ready", total=len(items), extra={"pdf_jobs": len(pdf_jobs)})
 
         self._review_queue = ReviewQueue(root)
         self._review_queue.load()
@@ -5410,6 +5604,13 @@ class TagIntegrator(HydrusMixin):
         # Resolve PDF DPI + comic/artist meta from options / settings / prompt
         # — only when rendering is enabled and discover actually queued jobs.
         if pdf_jobs and self.settings.pdf.pdf_enabled:
+            selected_meta = None
+            if prepare_pdf is not None:
+                configuration = prepare_pdf(pdf_jobs)
+                if configuration is None:
+                    self.request_cancel()
+                    return False
+                pdf_dpi, selected_meta = configuration
             if pdf_dpi is not None:
                 chosen_dpi = pdf_dpi
             elif options is not None and options.pdf_dpi is not None:
@@ -5420,21 +5621,13 @@ class TagIntegrator(HydrusMixin):
                 chosen_dpi = self.settings.pdf.pdf_dpi or PDF_DPI
 
             pdf_meta: Dict[str, Dict[str, str]] = {}
-            if options is not None and options.pdf_meta:
+            if selected_meta is not None:
+                pdf_meta = selected_meta
+            elif options is not None and options.pdf_meta:
                 pdf_meta = dict(options.pdf_meta)
             elif use_terminal_display and sys.stdin.isatty():
                 pdf_meta = prompt_for_pdf_meta(pdf_jobs)
             # Non-interactive fallback: comic = PDF stem (historical default).
-
-            print(f"📄 Rendering {len(pdf_jobs)} PDF(s) at {chosen_dpi} DPI in background…")
-            pdf_executor = cf.ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="pdf-render")
-            pdf_future = pdf_executor.submit(
-                self.render_pdf_jobs, pdf_jobs, chosen_dpi, pdf_completed,
-                pdf_meta)
-        elif pdf_jobs and not self.settings.pdf.pdf_enabled:
-            # Defensive: discover should have returned [] when disabled.
-            pdf_jobs = []
 
         prior_matches = self._hydrus_reconcile_prior_matches(
             ledger_mgr, items)
@@ -5489,17 +5682,17 @@ class TagIntegrator(HydrusMixin):
         if already_tagged:
             ledger_mgr.save_all()
             print(f"✅ Already Tagged page → {already_tagged} ledger-matched file(s)")
-        if not items and pdf_future is None:
+        if not items and not pdf_jobs:
             print("✅ Nothing to do — everything is tagged or already checked.")
             self.finalize_dir_fingerprints(
                 candidate_dirs, pdf_page_dirs, ledger_mgr, root=root)
             ledger_mgr.save_all()
             summary.pending_review = len(self._review_queue) if self._review_queue else 0
-            return summary
+            return False
         if self.cancelled():
             summary.cancelled = True
             ledger_mgr.save_all()
-            return summary
+            return False
 
         self.hash_all(items)
         items, duplicates, duplicate_groups = self.deduplicate(
@@ -5507,6 +5700,10 @@ class TagIntegrator(HydrusMixin):
         summary.duplicates = duplicates
         prior_duplicates_tagged = self._propagate_prior_duplicate_groups(
             root, duplicate_groups, ledger_mgr)
+        summary.duplicate_copies_tagged = prior_duplicates_tagged
+        if self.cancelled():
+            ledger_mgr.save_all()
+            return False
         if prior_duplicates_tagged:
             self._write_duplicates_log(root, ledger_mgr)
             ledger_mgr.save_all()
@@ -5518,12 +5715,12 @@ class TagIntegrator(HydrusMixin):
         if duplicates:
             ledger_mgr.save_all()
             print(f"♊ {duplicates} exact duplicate(s) skipped — see {DUPLICATES_FILE}")
-        if not items and pdf_future is None:
+        if not items and not pdf_jobs:
             print("✅ Nothing unique left to search.")
             self.finalize_dir_fingerprints(
                 candidate_dirs, pdf_page_dirs, ledger_mgr, root=root)
             ledger_mgr.save_all()
-            return summary
+            return False
 
         print(f"🔄 {self.enabled_pipeline_description()}")
         print(f"   {LiveDisplay._LEGEND}\n")
@@ -5651,7 +5848,7 @@ class TagIntegrator(HydrusMixin):
                 if item is _PERCEPTUAL_DONE:
                     perceptual_q.task_done()
                     return
-                if self.cancelled():
+                if not writes.allow_lookup():
                     perceptual_q.task_done()
                     # Drain remaining without processing
                     continue
@@ -5714,10 +5911,6 @@ class TagIntegrator(HydrusMixin):
                             item.md5, status, sources, sha256=sha,
                             direct_notes_applied=self.direct_notes_effective(),
                             hydrus_output=outcome.hydrus_output)
-                        _propagate_duplicates(
-                            item, tags, urls, sources, sha, notes=notes,
-                            ledger_status=status,
-                            hydrus_output=outcome.hydrus_output)
                         _record_tagged_media(item, tags)
                         source_totals = _bump_hit(sources)
                         result = f"{'+'.join(sources)}  ({len(tags)} tags)"
@@ -5726,6 +5919,10 @@ class TagIntegrator(HydrusMixin):
                             result += " · hydrus deleted"
                         self._emit("finish_file", track="perceptual",
                                    result=result, source_hits=source_totals)
+                        _propagate_duplicates(
+                            item, tags, urls, sources, sha, notes=notes,
+                            ledger_status=status,
+                            hydrus_output=outcome.hydrus_output)
                     else:
                         if item.lookup_errors:
                             failed = "+".join(sorted(item.lookup_errors))
@@ -5765,7 +5962,6 @@ class TagIntegrator(HydrusMixin):
                         extra={"retryable": True,
                                "failed_sources": ["local_media"]})
                     notify(f"⚠️  {e}; the file will be retried.")
-                    _maybe_save_ledgers()
                 except RetryableLookupError as e:
                     if self.cancelled():
                         self._emit(
@@ -5783,7 +5979,6 @@ class TagIntegrator(HydrusMixin):
                             "perceptual_lookup", "Perceptual lookup failures",
                             f"❌ perceptual lookup failed on "
                             f"{item.path.name}: {e}")
-                    _maybe_save_ledgers()
                 except UnusableMediaError as e:
                     self.ledger_record(
                         item.ledger,
@@ -5798,7 +5993,8 @@ class TagIntegrator(HydrusMixin):
                         extra={"retryable": False,
                                "failed_sources": ["local_media"]})
                     notify(f"⚠️  {e}; marked unreadable until the file changes.")
-                    _maybe_save_ledgers()
+                except DiskScanStopped:
+                    pass  # Drain the queue so the producer can join.
                 except Exception as e:
                     if not self._stop_for_broken_ca_bundle(e):
                         notify(
@@ -5807,7 +6003,15 @@ class TagIntegrator(HydrusMixin):
                 finally:
                     perceptual_q.task_done()
 
+        perc_thread = None
         try:
+            if pdf_jobs and not self.cancelled():
+                print(f"📄 Rendering {len(pdf_jobs)} PDF(s) at {chosen_dpi} DPI in background…")
+                pdf_executor = cf.ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="pdf-render")
+                pdf_future = pdf_executor.submit(
+                    copy_context().run, self.render_pdf_jobs, pdf_jobs,
+                    chosen_dpi, pdf_completed, pdf_meta)
             hash_interval = max(
                 (self.pace[s].interval for s in self.enabled_hash_services()),
                 default=0.0)
@@ -5832,12 +6036,13 @@ class TagIntegrator(HydrusMixin):
                 total=seed_count, extra={"growing": True})
 
             perc_thread = threading.Thread(
-                target=perceptual_worker, name="perceptual-worker", daemon=True)
+                target=copy_context().run, args=(perceptual_worker,),
+                name="perceptual-worker", daemon=True)
             perc_thread.start()
 
             with cf.ThreadPoolExecutor(max_workers=hash_workers) as ex:
                 for i, item in enumerate(hash_items):
-                    if self.cancelled():
+                    if not writes.allow_lookup():
                         break
                     nxt = hash_items[i + 1].path.name if i + 1 < len(hash_items) else None
                     self._emit("start_file", track="hash", index=i + 1,
@@ -5909,11 +6114,6 @@ class TagIntegrator(HydrusMixin):
                             item.md5, status, sources, sha256=sha,
                             direct_notes_applied=self.direct_notes_effective(),
                             hydrus_output=outcome.hydrus_output)
-                        _propagate_duplicates(
-                            item, tags, urls, sources, sha,
-                            force_associate_urls=force_assoc, notes=notes,
-                            ledger_status=status,
-                            hydrus_output=outcome.hydrus_output)
                         _record_tagged_media(item, tags)
                         source_totals = _bump_hit(sources)
                         result = f"{'+'.join(sources)}  ({len(tags)} tags)"
@@ -5923,6 +6123,11 @@ class TagIntegrator(HydrusMixin):
                         self._emit(
                             "finish_file", track="hash", result=result,
                             source_hits=source_totals)
+                        _propagate_duplicates(
+                            item, tags, urls, sources, sha,
+                            force_associate_urls=force_assoc, notes=notes,
+                            ledger_status=status,
+                            hydrus_output=outcome.hydrus_output)
                     elif item.kind == "image":
                         if item.lookup_errors:
                             # Do not spend slow perceptual quota—or commit a
@@ -6024,41 +6229,57 @@ class TagIntegrator(HydrusMixin):
                 except Exception as e:
                     notify(f"⚠️  Background PDF rendering failed: {e}")
 
-            self._emit("freeze_total", track="perceptual")
-            perceptual_q.put(_PERCEPTUAL_DONE)
-            perc_thread.join()
+        except DiskScanStopped:
+            pass
+        except BaseException:
+            self.request_cancel()
+            raise
         finally:
+            if perc_thread is not None:
+                self._emit("freeze_total", track="perceptual")
+                perceptual_q.put(_PERCEPTUAL_DONE)
+                perc_thread.join()
             if pdf_executor is not None:
                 pdf_executor.shutdown(wait=True)
             self._flush_repeated_issues()
-            # Close the panel before the closing bookkeeping below, whose
-            # notify()s must print rather than redraw a torn-down panel.
             self._detach_display()
-            self.finalize_dir_fingerprints(
-                candidate_dirs, pdf_page_dirs, ledger_mgr, root=root)
-            self._write_duplicates_log(root, ledger_mgr)
-            ledger_mgr.save_all()
+
+            summary.tagged = tagged
+            summary.unmatched = nomatch
+            summary.pending_review = pending_review_count
             if self._review_queue is not None:
-                self._review_queue.save()
+                summary.pending_review = max(
+                    summary.pending_review, len(self._review_queue))
+            summary.duplicates = max(duplicates, duplicates_tagged)
+            summary.duplicate_copies_tagged = duplicates_tagged
+            summary.total_items = len(items)
+            summary.cancelled = self.cancelled()
 
-        summary.tagged = tagged
-        summary.unmatched = nomatch
-        summary.pending_review = pending_review_count
-        if self._review_queue is not None:
-            summary.pending_review = max(
-                summary.pending_review, len(self._review_queue))
-        summary.duplicates = duplicates
-        summary.total_items = len(items)
-        summary.cancelled = self.cancelled()
-        if duplicates_tagged:
-            summary.duplicates = max(summary.duplicates, duplicates_tagged)
-        summary.duplicate_copies_tagged = duplicates_tagged
+            if not writes.stopped:
+                self.finalize_dir_fingerprints(
+                    candidate_dirs, pdf_page_dirs, ledger_mgr, root=root)
+            try:
+                ledger_mgr.save_all()
+            except DiskScanStopped:
+                pass
+            if self._review_queue is not None:
+                try:
+                    self._review_queue.save()
+                except DiskScanStopped:
+                    pass
+            try:
+                self._write_duplicates_log(root, ledger_mgr)
+            except DiskScanStopped:
+                pass
 
-        # ── Summary ──────────────────────────────────────────────────────────
-        total = len(items)
+        return True
+
+    def _print_folder_summary(self, summary: ScanSummary) -> None:
+        counts = summary.source_hits
+        total = summary.total_items
         label = "CANCELLED" if summary.cancelled else "DONE"
         print(f"\n🏁 {label}")
-        print(f"Total tagged:        {tagged}/{total}")
+        print(f"Total tagged:        {summary.tagged}/{total}")
         print(f"  ├─ e621 hits:      {counts['e621']}")
         print(f"  ├─ InkBunny hits:  {counts['inkbunny']}")
         print(f"  ├─ Danbooru hits:  {counts['danbooru']}")
@@ -6067,16 +6288,15 @@ class TagIntegrator(HydrusMixin):
         print(f"  ├─ SauceNAO hits:  {counts['saucenao']}")
         if counts.get("furarchiver"):
             print(f"  ├─ FurArchiver:    {counts['furarchiver']}")
-        print(f"  └─ No match:       {nomatch}")
-        if pending_review_count:
-            print(f"  └─ Needs review:   {pending_review_count}")
+        print(f"  └─ No match:       {summary.unmatched}")
+        if summary.pending_review:
+            print(f"  └─ Needs review:   {summary.pending_review}")
         if self.saucenao_exhausted:
             print("⚠️  SauceNAO was skipped after its daily quota was exhausted.")
-        if duplicates_tagged:
-            print(f"♊ Duplicate copies tagged: {duplicates_tagged}")
+        if summary.duplicate_copies_tagged:
+            print(f"♊ Duplicate copies tagged: {summary.duplicate_copies_tagged}")
         print(f"🗒️  Session ledgers updated across the scanned tree "
               f"({LEDGER_FILE} per folder)")
-        return summary
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────
@@ -7141,11 +7361,11 @@ def main() -> None:
             opts.sync_sidecars = True
         try:
             summary = ti.run(root, options=opts)
-            if summary.pending_review:
+            if summary.pending_review and not summary.cancelled:
                 _cli_review_loop(ti, root)
         except KeyboardInterrupt:
             ti.request_cancel()
-            sys.exit("\n⛔ Interrupted (progress saved to ledger).")
+            sys.exit("\n⛔ Interrupted.")
 
         if not prompt_for_another_folder():
             break
