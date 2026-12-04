@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import uuid
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields
@@ -748,6 +749,7 @@ class ScanSummary:
     duplicate_copies_tagged: int = 0
     tag_assignments: int = 0
     tag_counts: Dict[str, int] = field(default_factory=dict)
+    unsaved_outputs: List[str] = field(default_factory=list)
 
     def empty(self) -> bool:
         return (self.tagged == 0 and self.unmatched == 0 and
@@ -842,16 +844,25 @@ def resolve_settings_path(explicit: Optional[Path] = None) -> Path:
 
 
 def atomic_write_text(path: Path, text: str) -> None:
-    """Write *text* to *path* via a sibling ``.tmp`` + replace.
+    """Write UTF-8 with the same atomic replacement used by binary outputs."""
+    atomic_write_bytes(path, text.encode("utf-8"))
 
-    The one implementation of FurTag's crash-safe write, so an interrupted run
-    never leaves a half-written ledger/queue/report. Raises OSError; callers
-    decide whether that is fatal, warned, or ignored.
-    """
+
+def atomic_write_bytes(path: Path, payload: bytes) -> None:
+    """Replace a file only after its entire new contents reach disk."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    fd, name = tempfile.mkstemp(prefix=".furtag-", suffix=".tmp", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.exists():
+            tmp.chmod(path.stat().st_mode & 0o777)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 class SettingsStore:

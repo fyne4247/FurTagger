@@ -24,6 +24,7 @@ from typing import (
 
 import requests
 
+from furtag_scan_io import DiskScanStopped, write_scan_output
 from furtag_settings import (
     bind_hydrus_instance_identity,
     hydrus_instance_fingerprint_from_services,
@@ -348,9 +349,8 @@ class HydrusMixin:
         """Stage source results when Hydrus cannot receive them yet."""
         path = self._hydrus_pending_path(media)
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
             from furtag_settings import atomic_write_text
-            atomic_write_text(path, json.dumps({
+            payload = {
                 "version": 1,
                 "media": str(media.resolve()),
                 "tags": sorted(tags),
@@ -359,8 +359,12 @@ class HydrusMixin:
                 "known_sha256": known_sha256,
                 "url_policy": url_policy.value,
                 "force_associate_urls": sorted(force_associate_urls),
-            }, ensure_ascii=False, indent=2) + "\n")
+            }
+            write_scan_output(path, "Pending Hydrus metadata", lambda: atomic_write_text(
+                path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"))
             return True
+        except DiskScanStopped:
+            raise
         except Exception as e:
             _notify(f"❌ Could not stage Hydrus output for {media.name}: {e}")
             return False
@@ -1473,6 +1477,7 @@ class HydrusMixin:
             match: Callable[[Dict], bool],
             verified: Set[str],
             require_ledger_file: bool = False,
+            require_direct_notes: bool = True,
     ) -> Iterator[Tuple[Path, "Ledger", str, os.stat_result, Dict]]:
         """Walk touched ledgers for records still matching their fingerprint.
 
@@ -1492,7 +1497,10 @@ class HydrusMixin:
                     st = path.stat()
                 except OSError:
                     continue
-                if ledger.status_for(name, st.st_size, st.st_mtime) not in verified:
+                if ledger.status_for(
+                        name, st.st_size, st.st_mtime,
+                        require_direct_notes=require_direct_notes,
+                        mtime_ns=st.st_mtime_ns) not in verified:
                     continue
                 yield path, ledger, name, st, rec
 
