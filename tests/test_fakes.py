@@ -71,6 +71,23 @@ class TestHydrusEmptyFile(unittest.TestCase):
 
 
 class TestHydrusRouting(unittest.TestCase):
+    def test_failed_key_check_distinguishes_rejection_from_service_error(self):
+        for status in (403, 503):
+            with self.subTest(status=status):
+                session = FakeSession([
+                    ("GET", "verify_access_key", FakeResponse(status))])
+                ti = TagIntegrator(session=session)
+                with patch("furtag_hydrus._notify") as warning:
+                    ti._init_hydrus({"hydrus_api_url": "http://localhost",
+                                     "hydrus_access_key": "test-key"})
+                self.assertFalse(ti.has_hydrus)
+                warning.assert_called_once()
+                message = warning.call_args.args[0]
+                self.assertEqual("rejected" in message, status == 403)
+                self.assertIn(f"HTTP {status}", message)
+                self.assertIn("Folder scans", message)
+                self.assertNotIn("Manage File Relationships", message)
+
     def test_result_page_routing_new_vs_updated(self):
         session = FakeSession(routes=[
             ("GET", "verify_access_key", FakeResponse(200, {
@@ -1397,6 +1414,24 @@ class TestNoLiveCalls(unittest.TestCase):
                 "inkbunny_password": "password",
             })
         self.assertFalse(ti.has_inkbunny)
+
+    def test_inkbunny_login_timeout_leaves_other_sources_available(self):
+        session = FakeSession([
+            ("GET", "api_login.php", MagicMock(
+                side_effect=requests.ReadTimeout("connection details")))])
+        ti = TagIntegrator(session=session)
+        with patch("furtag.notify") as warning:
+            ti.load_credentials({
+                "inkbunny_username": "user", "inkbunny_password": "password",
+                "e621_username": "user", "e621_api_key": "test-key",
+            })
+        self.assertEqual(ti.enabled_hash_services(), ["e621"])
+        messages = [call.args[0] for call in warning.call_args_list
+                    if "InkBunny" in call.args[0]]
+        self.assertEqual(len(messages), 1)
+        self.assertIn("timed out", messages[0])
+        self.assertIn("Reconnect", messages[0])
+        self.assertNotIn("connection details", messages[0])
 
 
 def _auth_test_settings():

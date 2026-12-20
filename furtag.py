@@ -2799,7 +2799,7 @@ class TagIntegrator(HydrusMixin):
             )
             if r.status_code != 200:
                 raise RetryableLookupError(
-                    f"InkBunny search returned HTTP {r.status_code}")
+                    f"InkBunny login returned HTTP {r.status_code}")
             data = r.json()
             sid = data.get("sid", "")
             if sid:
@@ -2808,6 +2808,10 @@ class TagIntegrator(HydrusMixin):
                 return True
             self.has_inkbunny = False
             notify(f"‼️  InkBunny login failed: {data.get('error_message', data)}")
+            return False
+        except requests.Timeout:
+            notify("⚠️  InkBunny login timed out. Other sources can still run. "
+                   "Reconnect to retry InkBunny.")
             return False
         except (requests.RequestException, ValueError) as e:
             notify(f"❌ InkBunny login request failed: {e}")

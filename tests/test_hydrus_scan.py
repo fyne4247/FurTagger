@@ -186,6 +186,22 @@ class TestScanRun(unittest.TestCase):
             return [h for h in hashes if h != DELETED]
         return hashes
 
+    def test_missing_relationship_permission_warns_and_scans_kept_files(self):
+        session = self._session([KEPT], md5s={KEPT: KEPT_MD5})
+        ti = _integrator(session)
+        ti.hydrus_can_manage_relationships = False
+        scan = HydrusScanSettings(
+            include_deleted_duplicates=True, write_report=False, dry_run=True)
+        with patch("furtag.notify") as warning:
+            summary = self._run(ti, scan, {})
+
+        messages = [call.args[0] for call in warning.call_args_list
+                    if "Manage File Relationships" in call.args[0]]
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(summary.scanned, 1)
+        self.assertFalse(any("get_file_relationships" in url
+                             for _, url, _ in session.calls))
+
     def test_deleted_duplicate_supplies_tags_for_the_kept_file(self):
         session = self._session(
             [KEPT],
