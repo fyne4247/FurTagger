@@ -1282,6 +1282,71 @@ class TestHydrusLivePagePublisher(unittest.TestCase):
             ti._hydrus_finalize_result_page_run()
 
 
+class TestE621Responses(unittest.TestCase):
+    POST = {
+        "id": 123,
+        "description": "  Example description  ",
+        "tags": {"artist": ["an_artist"], "copyright": ["a_series"],
+                 "character": ["a_character"], "species": ["red_fox"],
+                 "general": ["blue_sky"], "meta": ["high_res"],
+                 "invalid": ["discard_me"]},
+        "pools": [42],
+    }
+
+    def _integrator(self, response):
+        session = FakeSession([
+            ("GET", "/posts", response),
+            ("GET", "/pools/42.json", FakeResponse(200, {
+                "name": "A_Comic", "post_ids": [100, 123]})),
+        ])
+        ti = TagIntegrator(session=session)
+        ti.has_e621 = ti.has_hydrus = ti.hydrus_can_edit_notes = True
+        ti.pace["e621"].wait = lambda: None
+        return ti
+
+    def test_current_and_legacy_posts_keep_categories_notes_and_pool_tags(self):
+        for lookup, version, payload in (
+                ("md5", "current", [self.POST]),
+                ("md5", "legacy", {"posts": [self.POST]}),
+                ("id", "current", self.POST),
+                ("id", "legacy", {"post": self.POST})):
+            with self.subTest(lookup=lookup, version=version):
+                ti = self._integrator(FakeResponse(200, payload))
+                metadata = (ti._e621_metadata_by_md5("0" * 32) if lookup == "md5"
+                            else ti._e621_metadata_by_id("123"))
+                self.assertEqual(metadata.tags, {
+                    "site:e621", "creator:an artist", "series:a series",
+                    "character:a character", "species:red fox", "blue sky",
+                    "high res", "comic:A Comic", "page:2"})
+                self.assertEqual(metadata.urls, {"https://e621.net/posts/123"})
+                self.assertEqual(metadata.notes, {
+                    "e621 description — post 123": "Example description"})
+                self.assertIn("mode=extended", ti.session.calls[0][1])
+                self.assertEqual(len(ti.session.calls), 2)
+
+    def test_empty_search_and_missing_post_are_clean_misses(self):
+        for payload in ([], {"posts": []}):
+            with self.subTest(payload=payload):
+                ti = self._integrator(FakeResponse(200, payload))
+                self.assertEqual(ti.e621_lookup_by_md5("0" * 32), (set(), set()))
+        ti = self._integrator(FakeResponse(404))
+        self.assertEqual(ti.e621_lookup_by_id("123"), (set(), set()))
+        self.assertEqual(ti.e621_lookup_by_md5("0" * 32), (set(), set()))
+
+    def test_unexpected_responses_are_retryable(self):
+        for payload in ("busy", {"error": "busy"}, {"posts": "bad"}, [[]], [{}],
+                        [{"id": -1, "tags": {}}],
+                        [{"id": 123, "tags": ["flat_tag"]}],
+                        [{"id": 123, "tags": {"artist": [None]}}]):
+            with self.subTest(payload=payload):
+                ti = self._integrator(FakeResponse(200, payload))
+                with self.assertRaises(RetryableLookupError):
+                    ti.e621_lookup_by_md5("0" * 32)
+        ti = self._integrator(FakeResponse(200, {"post": []}))
+        with self.assertRaises(RetryableLookupError):
+            ti.e621_lookup_by_id("123")
+
+
 class TestNoLiveCalls(unittest.TestCase):
     def test_hash_lookup_uses_session(self):
         session = FakeSession(routes=[

@@ -69,7 +69,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
 import requests
 from PIL import Image, ImageFile, UnidentifiedImageError
@@ -2642,8 +2642,8 @@ class TagIntegrator(HydrusMixin):
 
     # ── e621 API ─────────────────────────────────────────────────────────────
 
-    def _e621_get(self, url: str) -> Optional[Dict]:
-        """GET from e621 with auth; failures remain retryable, never misses."""
+    def _e621_get(self, url: str) -> Optional[Union[Dict, List]]:
+        """Return e621's JSON object or array, reserving None for HTTP 404."""
         self.pace["e621"].wait()
         if self.cancelled():
             raise RetryableLookupError("e621 lookup cancelled")
@@ -2662,11 +2662,14 @@ class TagIntegrator(HydrusMixin):
                     "‼️  e621 authentication rejected – disabled until "
                     "credentials are reloaded.")
             if r.status_code == 404:
-                return {}
+                return None
             if r.status_code != 200:
                 raise RetryableLookupError(
                     f"e621 returned HTTP {r.status_code}")
-            return r.json()
+            data = r.json()
+            if not isinstance(data, (dict, list)):
+                raise RetryableLookupError("e621 returned an unexpected response")
+            return data
         except (requests.RequestException, ValueError) as e:
             raise RetryableLookupError(f"e621 request failed: {e}") from e
 
@@ -2677,8 +2680,16 @@ class TagIntegrator(HydrusMixin):
     def _e621_metadata_by_md5(self, md5: str) -> SourceMetadata:
         if not md5 or not self.has_e621:
             return SourceMetadata()
-        data = self._e621_get(f"https://e621.net/posts.json?tags=md5:{md5}")
-        posts = data.get("posts", []) if data else []
+        # Extended mode keeps tag categories. Basic mode flattens artists,
+        # characters, etc. into one list, losing the namespaces we write.
+        data = self._e621_get(
+            f"https://e621.net/posts.json?tags=md5:{md5}&mode=extended")
+        if data is None:
+            return SourceMetadata()
+        # Current searches return an array. Older responses wrap it in "posts".
+        posts = data.get("posts") if isinstance(data, dict) else data
+        if not isinstance(posts, list):
+            raise RetryableLookupError("e621 search returned no post list")
         return self._parse_e6_metadata(posts[0]) if posts else SourceMetadata()
 
     def e621_lookup_by_id(self, pid: str) -> Tuple[Set[str], Set[str]]:
@@ -2688,33 +2699,41 @@ class TagIntegrator(HydrusMixin):
     def _e621_metadata_by_id(self, pid: str) -> SourceMetadata:
         if not pid or not self.has_e621:
             return SourceMetadata()
-        data = self._e621_get(f"https://e621.net/posts/{pid}.json")
-        post = data.get("post", {}) if data else {}
-        return self._parse_e6_metadata(post) if post else SourceMetadata()
+        data = self._e621_get(f"https://e621.net/posts/{pid}.json?mode=extended")
+        if data is None:
+            return SourceMetadata()
+        # Only legacy single-post responses have a "post" wrapper.
+        post = data.get("post", data) if isinstance(data, dict) else data
+        return self._parse_e6_metadata(post)
 
     def _parse_e6_post(self, post: Dict) -> Tuple[Set[str], Set[str]]:
         """Convert an e621 post into (tags, urls). Includes pool/comic tags."""
         metadata = self._parse_e6_metadata(post)
         return metadata.tags, metadata.urls
 
-    def _parse_e6_metadata(self, post: Dict) -> SourceMetadata:
+    def _parse_e6_metadata(self, post: object) -> SourceMetadata:
         """Convert an e621 post into tags, URLs, and its source description."""
+        if (not isinstance(post, dict)
+                or not re.fullmatch(r"[1-9]\d*", str(post.get("id")))):
+            raise RetryableLookupError("e621 returned an invalid post")
+        groups = post.get("tags")
+        if not isinstance(groups, dict):
+            raise RetryableLookupError("e621 post is missing tag categories")
+
+        post_id = int(post["id"])
         tags: Set[str] = {"site:e621"}
-        urls: Set[str] = set()
+        urls = {f"https://e621.net/posts/{post_id}"}
         notes: Dict[str, str] = {}
 
-        post_id = post.get("id")
-        if post_id:
-            urls.add(f"https://e621.net/posts/{post_id}")
-            description = post.get("description")
-            if (self.direct_notes_effective()
-                    and isinstance(description, str)
-                    and description.strip()):
-                notes[f"e621 description — post {post_id}"] = description.strip()
+        description = post.get("description")
+        if (self.direct_notes_effective()
+                and isinstance(description, str)
+                and description.strip()):
+            notes[f"e621 description — post {post_id}"] = description.strip()
 
-        for ns, lst in post.get("tags", {}).items():
-            if not isinstance(lst, list):
-                continue
+        for ns, lst in groups.items():
+            if not isinstance(lst, list) or not all(isinstance(t, str) for t in lst):
+                raise RetryableLookupError("e621 returned an invalid tag category")
             for raw_tag in lst:
                 clean = raw_tag.replace("_", " ").strip()
                 if not clean:
@@ -2732,7 +2751,7 @@ class TagIntegrator(HydrusMixin):
 
         # Pool / comic detection
         pool_ids = post.get("pools", []) or []
-        if pool_ids and post_id:
+        if pool_ids:
             tags |= self._e621_pool_tags(pool_ids, post_id)
 
         return SourceMetadata(tags=tags, urls=urls, notes=notes)

@@ -326,6 +326,27 @@ class TestScanRun(unittest.TestCase):
                          [OTHER_KEPT])
         self.assertEqual(ti.hydrus_result_pages["duplicates"].hashes, [KEPT])
 
+    def test_dry_run_parses_e621_search_hits_and_empty_lists(self):
+        other_md5 = "3" * 32
+        session = self._session(
+            [KEPT, OTHER_KEPT], md5s={KEPT: KEPT_MD5, OTHER_KEPT: other_md5})
+        session.routes.extend([
+            ("GET", f"posts.json?tags=md5:{KEPT_MD5}", FakeResponse(200, [
+                {"id": 123, "tags": {"artist": ["someone"]}}])),
+            ("GET", f"posts.json?tags=md5:{other_md5}", FakeResponse(200, [])),
+        ])
+        ti = _integrator(session)
+        ti.pace["e621"].wait = lambda: None
+        scan = HydrusScanSettings(
+            dry_run=True, write_report=False, include_deleted_duplicates=False)
+        summary = ti.scan_hydrus_db(scan, use_terminal_display=False)
+
+        self.assertEqual(summary.errors, 0)
+        self.assertEqual(summary.source_hits["e621"], 1)
+        self.assertEqual(summary.tagged, 1)
+        self.assertEqual(summary.unmatched, 1)
+        self.assertFalse(any(method == "POST" for method, _, _ in session.calls))
+
     def test_dry_run_writes_nothing_to_hydrus(self):
         session = self._session(
             [KEPT],
