@@ -186,6 +186,22 @@ class TestScanRun(unittest.TestCase):
             return [h for h in hashes if h != DELETED]
         return hashes
 
+    def test_missing_relationship_permission_warns_and_scans_kept_files(self):
+        session = self._session([KEPT], md5s={KEPT: KEPT_MD5})
+        ti = _integrator(session)
+        ti.hydrus_can_manage_relationships = False
+        scan = HydrusScanSettings(
+            include_deleted_duplicates=True, write_report=False, dry_run=True)
+        with patch("furtag.notify") as warning:
+            summary = self._run(ti, scan, {})
+
+        messages = [call.args[0] for call in warning.call_args_list
+                    if "Manage File Relationships" in call.args[0]]
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(summary.scanned, 1)
+        self.assertFalse(any("get_file_relationships" in url
+                             for _, url, _ in session.calls))
+
     def test_deleted_duplicate_supplies_tags_for_the_kept_file(self):
         session = self._session(
             [KEPT],
@@ -325,6 +341,27 @@ class TestScanRun(unittest.TestCase):
         self.assertEqual(ti.hydrus_result_pages["updated"].hashes,
                          [OTHER_KEPT])
         self.assertEqual(ti.hydrus_result_pages["duplicates"].hashes, [KEPT])
+
+    def test_dry_run_parses_e621_search_hits_and_empty_lists(self):
+        other_md5 = "3" * 32
+        session = self._session(
+            [KEPT, OTHER_KEPT], md5s={KEPT: KEPT_MD5, OTHER_KEPT: other_md5})
+        session.routes.extend([
+            ("GET", f"posts.json?tags=md5:{KEPT_MD5}", FakeResponse(200, [
+                {"id": 123, "tags": {"artist": ["someone"]}}])),
+            ("GET", f"posts.json?tags=md5:{other_md5}", FakeResponse(200, [])),
+        ])
+        ti = _integrator(session)
+        ti.pace["e621"].wait = lambda: None
+        scan = HydrusScanSettings(
+            dry_run=True, write_report=False, include_deleted_duplicates=False)
+        summary = ti.scan_hydrus_db(scan, use_terminal_display=False)
+
+        self.assertEqual(summary.errors, 0)
+        self.assertEqual(summary.source_hits["e621"], 1)
+        self.assertEqual(summary.tagged, 1)
+        self.assertEqual(summary.unmatched, 1)
+        self.assertFalse(any(method == "POST" for method, _, _ in session.calls))
 
     def test_dry_run_writes_nothing_to_hydrus(self):
         session = self._session(

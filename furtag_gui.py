@@ -1895,11 +1895,8 @@ class MainWindow(QMainWindow):
             problems.append(
                 "No exact-hash source is enabled and available. Enable e621, "
                 "InkBunny, Danbooru, or Gelbooru and check its credentials.")
-        if (scan.include_deleted_duplicates
-                and not self.integrator.hydrus_can_manage_relationships):
-            self._add_issue(
-                "Deleted-duplicate lookups need the Hydrus 'Manage File "
-                "Relationships' permission; kept files will still be scanned.")
+        # The scan itself warns about unavailable deleted duplicates once
+        # connected. A failed key check tells us nothing about permissions.
         if problems:
             QMessageBox.warning(self, "Cannot start", "\n\n".join(problems))
             return

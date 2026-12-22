@@ -271,8 +271,11 @@ class HydrusMixin:
                 timeout=10,
             )
             if r.status_code != 200:
-                _notify(f"‼️  Hydrus API rejected access key (HTTP {r.status_code}) – "
-                       f"sidecars only.")
+                reason = ("Hydrus rejected the access key"
+                          if r.status_code in (401, 403)
+                          else "Hydrus access check failed")
+                _notify(f"‼️  {reason} (HTTP {r.status_code}). Database scans "
+                        "need a connection. Folder scans can still write sidecars.")
                 return
             access = r.json()
             permissions = access.get("basic_permissions") or []
